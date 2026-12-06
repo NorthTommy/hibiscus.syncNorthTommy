@@ -3,11 +3,16 @@ package de.northtommy.hibiscus.syncNorthTommy.traderepublic;
 
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
+import org.eclipse.swt.graphics.GC;
 
 import java.net.URI;
 import java.util.concurrent.TimeUnit;
-
+import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.GregorianCalendar;
@@ -25,6 +30,7 @@ import de.northtommy.hibiscus.syncNorthTommy.SyncNTSynchronizeJobKontoauszugLogg
 import de.northtommy.hibiscus.syncNorthTommy.WebResult;
 import de.northtommy.hibiscus.syncNorthTommy.traderepublic.TraderepublicWebSocket.RxState;
 import de.willuhn.datasource.rmi.DBIterator;
+import de.willuhn.jameica.hbci.HBCI;
 import de.willuhn.jameica.hbci.Settings;
 import de.willuhn.jameica.hbci.messaging.ObjectChangedMessage;
 import de.willuhn.jameica.hbci.messaging.ObjectDeletedMessage;
@@ -156,6 +162,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		if (!pwrt.trHeaders.containsKey("x-tr-platform")) {
 			headers.add(new KeyValue<String, String>("x-tr-platform", "web"));
 		}
+		logDeviceInfo(pwrt.trHeaders.get("x-tr-device-info"));
 
 		
 		// Login step 1: phone number + PIN -> processId, confirmation in the app is requested by the server
@@ -177,8 +184,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 			trialCount++;
 			// retry only on AWS WAF rejections (403/405); every retry is a full login with PIN,
 			// so other errors (e.g. 429 TOO_MANY_REQUESTS) must not be repeated
-			int status = response.getHttpStatus();
-			retryLogin = ((status == 403) || (status == 405)) && (trialCount < 3);
+			retryLogin = isWafRejection(response) && (trialCount < 3);
 			if (retryLogin) {
 				// try with new AWS WAF token after a moment
 				Thread.sleep(300);
@@ -187,21 +193,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		
 		if (response.getHttpStatus() != 200) {
 			log(Level.DEBUG, "login Step 1 response: " + response.getContent());
-			if (response.getHttpStatus() == 429) {
-				// rate limit of the server, e.g. {"errors":[{"errorCode":"TOO_MANY_REQUESTS","meta":{"nextAttemptInSeconds":52,...}}]}
-				int nextAttemptInSeconds = -1;
-				var errors = response.getJSONObject().optJSONArray("errors");
-				if (errors != null && errors.length() > 0) {
-					var meta = errors.optJSONObject(0) != null ? errors.optJSONObject(0).optJSONObject("meta") : null;
-					if (meta != null) {
-						nextAttemptInSeconds = meta.optInt("nextAttemptInSeconds", -1);
-					}
-				}
-				if (nextAttemptInSeconds > 0) {
-					throw new ApplicationException("Zu viele Anmeldeversuche. Bitte in ca. " + nextAttemptInSeconds + " Sekunden erneut versuchen.");
-				}
-				throw new ApplicationException("Zu viele Anmeldeversuche. Bitte sp\u00E4ter erneut versuchen.");
-			}
+			throwIfTooManyRequests(response);
 			throw new ApplicationException("Login Step 1 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
 		}
 		collectSessionCookies(response, "Login Step 1");
@@ -234,9 +226,13 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 			response = doRequest(TRADEREP_LOGIN_PROCESS_URL + processId, 
 					HttpMethod.GET, headers, "application/json", null);
 			if (response.getHttpStatus() != 200) {
-				// single failed poll (e.g. WAF token just changing) is tolerated, the timeout limits retries
 				log(Level.DEBUG, "Login Step 2 poll HTTP " + response.getHttpStatus() + ": " + response.getContent());
-				continue;
+				if (isWafRejection(response)) {
+					// single failed poll (WAF token just changing) is tolerated, the timeout limits retries
+					continue;
+				}
+				throwIfTooManyRequests(response);
+				throw new ApplicationException("Login Step 2 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
 			}
 			collectSessionCookies(response, "Login Step 2");
 			json = response.getJSONObject();
@@ -269,6 +265,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		
 		trialCount = 0;
 		response = null;
+		boolean retryAccount;
 		do {
 			log(Level.DEBUG, "(re-)try getting account data");
 			updateRequestAuthHeaders(headers);
@@ -278,14 +275,17 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 					null);
 			
 			trialCount++;
-			if (response.getHttpStatus() != 200) {
+			// retry only on AWS WAF rejections (403/405)
+			retryAccount = isWafRejection(response) && (trialCount < 3);
+			if (retryAccount) {
 				// try with new AWS WAF token after a moment
 				Thread.sleep(300);
 			}
-		} while ((response.getHttpStatus() != 200) && (trialCount < 3));
-		
+		} while (retryAccount);
+
 		if (response.getHttpStatus() != 200) {
 			log(Level.DEBUG, "Response: " + response.getContent());
+			throwIfTooManyRequests(response);
 			throw new ApplicationException("Holen der Kontodaten fehlgeschlagen");
 		}
 		collectSessionCookies(response, "Account");
@@ -306,10 +306,25 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 					untilDate = u.getDatum();
 				}
 			}
-			var gc = GregorianCalendar.getInstance();
-			gc.setTime(untilDate);
+			
+			// works for java.util.Date and java.sql.Date (java.sql.Date.toInstant() throws)
+			LocalDate until = Instant.ofEpochMilli(untilDate.getTime())
+					.atZone(ZoneId.systemDefault())
+					.toLocalDate()
+					.minusDays(30);
+
+			// back to java.util.Date
+			untilDate = java.util.Date.from(until.atStartOfDay(ZoneId.systemDefault()).toInstant());
+			//var gc = GregorianCalendar.getInstance();
+			//gc.setTime(untilDate);
 			// to be sure
-			gc.add(GregorianCalendar.DAY_OF_MONTH, -10);
+			//gc.add(GregorianCalendar.DAY_OF_MONTH, -10);
+			//untilDate = gc.getTime();
+			log(Level.INFO, "Saldo und Ums\u00E4tze abrufen bis: ~" + HBCI.DATEFORMAT.format(untilDate));
+		}
+		
+		if (fetchAll || (untilDate == null)) {
+			log(Level.INFO, "Saldo und Ums\u00E4tze abrufen bis: alle" );
 		}
 		
 		String destUri = TRADEREP_WSS_URL;
@@ -640,6 +655,57 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
  			} catch (Exception e) {}
         }
 		return true;
+	}
+
+	/**
+	 * @return true if the request was rejected by the AWS WAF (403/405) - a retry with a new token may help
+	 */
+	private static boolean isWafRejection(WebResult response) {
+		int status = response.getHttpStatus();
+		return (status == 403) || (status == 405);
+	}
+
+	/**
+	 * Throws an exception with the waiting time given by the server if the response is a rate limit (429),
+	 * e.g. {"errors":[{"errorCode":"TOO_MANY_REQUESTS","meta":{"nextAttemptInSeconds":52,...}}]}
+	 */
+	private static void throwIfTooManyRequests(WebResult response) throws ApplicationException {
+		if (response.getHttpStatus() != 429) {
+			return;
+		}
+		int nextAttemptInSeconds = -1;
+		var errors = response.getJSONObject().optJSONArray("errors");
+		if (errors != null && errors.length() > 0) {
+			var meta = errors.optJSONObject(0) != null ? errors.optJSONObject(0).optJSONObject("meta") : null;
+			if (meta != null) {
+				nextAttemptInSeconds = meta.optInt("nextAttemptInSeconds", -1);
+			}
+		}
+		if (nextAttemptInSeconds > 0) {
+			throw new ApplicationException("Zu viele Anmeldeversuche. Bitte in ca. " + nextAttemptInSeconds + " Sekunden erneut versuchen.");
+		}
+		throw new ApplicationException("Zu viele Anmeldeversuche. Bitte sp\u00E4ter erneut versuchen.");
+	}
+
+	/**
+	 * Logs the decoded device info (x-tr-device-info is Base64 encoded JSON) to compare it between runs.
+	 * The stable device id is shortened.
+	 */
+	private void logDeviceInfo(String deviceInfoHeader) {
+		if (isBlank(deviceInfoHeader)) {
+			log(Level.DEBUG, "device info: not available");
+			return;
+		}
+		try {
+			var deviceInfo = new JSONObject(new String(java.util.Base64.getDecoder().decode(deviceInfoHeader), utf8));
+			var stableDeviceId = deviceInfo.optString("stableDeviceId");
+			if (stableDeviceId.length() > 12) {
+				deviceInfo.put("stableDeviceId", stableDeviceId.substring(0, 12) + "...");
+			}
+			log(Level.DEBUG, "device info: " + deviceInfo);
+		} catch (Exception e) {
+			log(Level.DEBUG, "device info: unable to decode - " + e.getMessage());
+		}
 	}
 
 	/**
