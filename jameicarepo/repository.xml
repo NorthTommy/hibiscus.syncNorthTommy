@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="ISO-8859-1"?>
  
-<repository xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-  xsi:noNamespaceSchemaLocation="http://www.willuhn.de/schema/jameica-repository-1.0.xsd"
+<repository xmlns="http://www.willuhn.de/schema/jameica-repository" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.willuhn.de/schema/jameica-repository http://www.willuhn.de/schema/jameica-repository-1.0.xsd"
   name="Updates für hibiscus.syncNorthTommy Jameica-Plugin">
  
    <plugins name="hibiscus.syncNorthTommy" certificate="https://northtommy.linkpc.net/hibiscus/hibkey.cer">
@@ -16,6 +16,7 @@
      <!--<plugin url="https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.3.6" />-->
      <!--<plugin url="https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.3.7" />-->
      <plugin url="https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.4.0" />
+     <plugin url="https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.5.0" />
    </plugins>
 
  

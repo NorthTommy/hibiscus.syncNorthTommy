@@ -50,7 +50,7 @@ public class AmzZiniaSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKonto
 	protected SynchronizeBackend getBackend() { return backend; }
 
 	@Override
-	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
+	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean fetchAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
 	{
 		ArrayList<KeyValue<String, String>> headers = new ArrayList<>();
 
@@ -447,11 +447,15 @@ public class AmzZiniaSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKonto
 								//duplicateRxFound[0] = true;
 								if (duplicate.hasFlag(Umsatz.FLAG_NOTBOOKED))
 								{
-									// compare by datum, id, betrag -> daher kein update
 									duplicate.setFlags(newUmsatz.getFlags());
 									duplicate.setSaldo(newUmsatz.getSaldo());
 									duplicate.setWeitereVerwendungszwecke(newUmsatz.getWeitereVerwendungszwecke());
-
+									// some fields might only be changed if duplicate by transactionID
+									// if no ID and duplicate by Betrag, Datum.... the transactions wouldn't be duplicate anyway
+									duplicate.setZweck(newUmsatz.getZweck());
+									duplicate.setZweck2(newUmsatz.getZweck2());
+									duplicate.setDatum(newUmsatz.getDatum());
+									duplicate.setBetrag(newUmsatz.getBetrag());
 									duplicate.setGegenkontoBLZ(newUmsatz.getGegenkontoBLZ());
 									duplicate.setGegenkontoName(newUmsatz.getGegenkontoName());
 									duplicate.setGegenkontoNummer(newUmsatz.getGegenkontoNummer());
@@ -461,8 +465,8 @@ public class AmzZiniaSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKonto
 									duplicate.setMandateId(newUmsatz.getMandateId());
 									duplicate.setCustomerRef(newUmsatz.getCustomerRef());
 									duplicate.store();
-									duplicatesRxNotBooked.add(duplicate);
 									Application.getMessagingFactory().sendMessage(new ObjectChangedMessage(duplicate));
+									duplicatesRxNotBooked.add(duplicate);
 								} else {
 									// we should stop only on first booked transaction, else we may loose some pending if they are more on a further request.
 									// nevertheless this assumes, that pending transactions are more or less at the beginning of the transactions
@@ -487,7 +491,7 @@ public class AmzZiniaSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKonto
 					}); // forEarch records
 					
 				
-				} while ( ( !duplicateRxFound[0] ) && 
+				} while ( ( !duplicateRxFound[0] ||  fetchAll) && 
 						  ( !transactionNextCursor.isBlank() || transactionHasPendingRecords ) 
 						);
 				
@@ -502,20 +506,22 @@ public class AmzZiniaSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKonto
 				monitor.setPercentComplete(monitorComplete);
 				log(Level.INFO, "Import erfolgreich. Pr\u00FCfe Reservierungen ...");
 				
-				umsaetze.begin();
-				while (umsaetze.hasNext())
-				{
-					Umsatz umsatz = umsaetze.next();
-					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
-					{
-						if (!duplicatesRxNotBooked.contains(umsatz))
-						{
-							var id = umsatz.getID();
-							umsatz.delete();
-							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
-						}
-					}
-				}
+				log(Level.INFO, "L\u00f6sche nicht mehr existierende Reservierungen");
+				deleteMissingUnbooked(duplicatesRxNotBooked);
+//				umsaetze.begin();
+//				while (umsaetze.hasNext())
+//				{
+//					Umsatz umsatz = umsaetze.next();
+//					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
+//					{
+//						if (!duplicatesRxNotBooked.contains(umsatz))
+//						{
+//							var id = umsatz.getID();
+//							umsatz.delete();
+//							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
+//						}
+//					}
+//				}
 				
 			} // if (fetchUmsatz)
 			
