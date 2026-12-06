@@ -29,3 +29,4 @@ Version		Date			Change
 							Fixed TR login detecting a "not"-App-Website-Client somehow
 							Removed most of dependent libraries from own jar and added dependencies to SyncusGnampfus deployed support-plugins
 							Added closing of "Login-Confirm"-Dialogbox automatically if the login passed using the mobile-App
+0.6.0		2026-12-06		Integrated Pull-Request #20 for Authenticator-Support in TR (Change to pull request: only a single retry of AWS token error with same Code to prevent locking of account, adapted to new confirmation dialog handling)
