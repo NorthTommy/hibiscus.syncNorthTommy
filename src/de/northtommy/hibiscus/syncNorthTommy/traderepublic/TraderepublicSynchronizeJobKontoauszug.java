@@ -3,11 +3,16 @@ package de.northtommy.hibiscus.syncNorthTommy.traderepublic;
 
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
+import org.eclipse.swt.graphics.GC;
 
 import java.net.URI;
 import java.util.concurrent.TimeUnit;
-
+import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.GregorianCalendar;
@@ -25,6 +30,7 @@ import de.northtommy.hibiscus.syncNorthTommy.SyncNTSynchronizeJobKontoauszugLogg
 import de.northtommy.hibiscus.syncNorthTommy.WebResult;
 import de.northtommy.hibiscus.syncNorthTommy.traderepublic.TraderepublicWebSocket.RxState;
 import de.willuhn.datasource.rmi.DBIterator;
+import de.willuhn.jameica.hbci.HBCI;
 import de.willuhn.jameica.hbci.Settings;
 import de.willuhn.jameica.hbci.messaging.ObjectChangedMessage;
 import de.willuhn.jameica.hbci.messaging.ObjectDeletedMessage;
@@ -33,6 +39,7 @@ import de.willuhn.jameica.hbci.rmi.Konto;
 import de.willuhn.jameica.hbci.rmi.Umsatz;
 import de.willuhn.jameica.hbci.synchronize.SynchronizeBackend;
 import de.willuhn.jameica.system.Application;
+import de.willuhn.jameica.system.OperationCanceledException;
 import de.willuhn.logging.Level;
 import de.willuhn.util.ApplicationException;
 
@@ -41,6 +48,7 @@ import de.willuhn.util.ApplicationException;
 public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKontoauszug implements SyncNTSynchronizeJob , SyncNTSynchronizeJobKontoauszugLoggerI
 {
 
+	private static final String TRADEREP_REQUEST_ORIGIN = "https://app.traderepublic.com";
 	private static final String TRADEREP_PLAYWRIGTH_LOGIN = "https://app.traderepublic.com/login";
 	
 	private static final String TRADEREP_LOGIN_URL = "https://api.traderepublic.com/api/v2/auth/web/login";
@@ -54,6 +62,10 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 	private static final String TRADEREP_DEFAULT_CLIENT_VERSION = "14.23.3";
 	// polling interval of the login process (web app polls every ~2.3s)
 	private static final int LOGIN_POLL_INTERVAL_MS = 2000;
+	// interval for checking the cancel button of the confirmation dialog while waiting for the next poll
+	private static final int CONFIRM_CANCEL_CHECK_INTERVAL_MS = 200;
+	// maximum time to wait until the confirmation dialog is shown
+	private static final int CONFIRM_DIALOG_OPEN_TIMEOUT_MS = 10000;
 	// max. time for the user to confirm the login in the app (server side expiry is ~2min)
 	private static final int LOGIN_CONFIRM_TIMEOUT_MS = 150000;
 	
@@ -75,10 +87,10 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 	protected SynchronizeBackend getBackend() { return backend; }
 
 	@Override
-	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
+	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean fetchAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
 	{
 		try {
-			return processInternal(konto, fetchSaldo, fetchUmsatz, umsaetze, user, passwort);
+			return processInternal(konto, fetchSaldo, fetchUmsatz, fetchAll, umsaetze, user, passwort);
 		} finally {
 			// browser must also be closed if login fails (before the websocket part with its own cleanup)
 			stopBrowser();
@@ -97,7 +109,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		}
 	}
 
-	private boolean processInternal(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
+	private boolean processInternal(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean fetchAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
 	{
 		int trialCount = 0;
 		WebResult response = null;
@@ -138,9 +150,17 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		Thread.sleep(1000);
 		
 		// add default headers for any communication
-		headers.add(new KeyValue<String, String>("Accept", "*/*"));
-		headers.add(new KeyValue<String, String>("Accept-Language", "en"));
+		// Accept, Accept-Language and Origin as sent by the web app (see HAR of browser login)
+		headers.add(new KeyValue<String, String>("Accept", "application/json, text/plain, */*"));
+		headers.add(new KeyValue<String, String>("Accept-Language", "de"));
 		headers.add(new KeyValue<String, String>("Accept-Encoding", "gzip, deflate, br, zstd"));
+		headers.add(new KeyValue<String, String>("Origin", TRADEREP_REQUEST_ORIGIN));
+		// user agent of the background browser, so that it matches the browser data in x-tr-device-info
+		if (!isBlank(pwrt.userAgent)) {
+			headers.add(new KeyValue<String, String>("User-Agent", pwrt.userAgent));
+		} else {
+			log(Level.WARN, "got no User-Agent from web app - default user agent is used");
+		}
 		// x-tr-platform, x-tr-app-version, x-tr-device-info as sent by the web app
 		for (var trHeader : pwrt.trHeaders.entrySet()) {
 			headers.add(new KeyValue<String, String>(trHeader.getKey(), trHeader.getValue()));
@@ -148,6 +168,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		if (!pwrt.trHeaders.containsKey("x-tr-platform")) {
 			headers.add(new KeyValue<String, String>("x-tr-platform", "web"));
 		}
+		logDeviceInfo(pwrt.trHeaders.get("x-tr-device-info"));
 
 		
 		// Login step 1: phone number + PIN -> processId, confirmation in the app is requested by the server
@@ -158,22 +179,27 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		
 		trialCount = 0;
 		response = null;
+		boolean retryLogin;
 		do {
 			log(Level.DEBUG, "(re-)try login Step 1");
 			updateRequestAuthHeaders(headers);
-			
-			response = doRequest(TRADEREP_LOGIN_URL, HttpMethod.POST, headers, "application/json", 
+
+			response = doRequest(TRADEREP_LOGIN_URL, HttpMethod.POST, headers, "application/json",
 					loginBody.toString());
-			
+
 			trialCount++;
-			if (response.getHttpStatus() != 200) {
+			// retry only on AWS WAF rejections (403/405); every retry is a full login with PIN,
+			// so other errors (e.g. 429 TOO_MANY_REQUESTS) must not be repeated
+			retryLogin = isWafRejection(response) && (trialCount < 3);
+			if (retryLogin) {
 				// try with new AWS WAF token after a moment
 				Thread.sleep(300);
 			}
-		} while ((response.getHttpStatus() != 200) && (trialCount < 3));
+		} while (retryLogin);
 		
 		if (response.getHttpStatus() != 200) {
 			log(Level.DEBUG, "login Step 1 response: " + response.getContent());
+			throwIfTooManyRequests(response);
 			throw new ApplicationException("Login Step 1 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
 		}
 		collectSessionCookies(response, "Login Step 1");
@@ -191,34 +217,64 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		// Login step 2: poll login process until the user confirmed in the app
 		
 		log(Level.INFO, "Bitte den Login in der Traderepublic App best\u00E4tigen");
-		// NOTE: if notifyUser() is modal, polling continues after the dialog was closed
-		Application.getCallback().notifyUser("Bitte bestaetige den Login mittels der Traderepublic App");
-		
+		// GUI: modal dialog with cancel button, opened in its own thread. Polling starts only after
+		// the dialog is shown, so it can always be closed when polling is finished.
+		// Server/console mode: notifyUser() does not block there.
+		TraderepublicConfirmDialog confirmDialog = null;
+		if (!Application.inServerMode()) {
+			confirmDialog = new TraderepublicConfirmDialog("Trade Republic", "Bitte best\u00E4tige den Login mittels der Traderepublic App.");
+			if (!confirmDialog.openInBackground(CONFIRM_DIALOG_OPEN_TIMEOUT_MS)) {
+				log(Level.WARN, "confirmation dialog could not be shown - polling anyway");
+			}
+		} else {
+			Application.getCallback().notifyUser("Bitte best\u00E4tige den Login mittels der Traderepublic App");
+		}
+
 		long pollStart = System.currentTimeMillis();
 		String loginStatus = "PENDING";
-		while (loginStatus.equalsIgnoreCase("PENDING")) {
-			if ((System.currentTimeMillis() - pollStart) > LOGIN_CONFIRM_TIMEOUT_MS) {
-				throw new ApplicationException("Zeitueberschreitung Login-Best\u00E4tigung in der App");
+		try {
+			while (loginStatus.equalsIgnoreCase("PENDING")) {
+				if ((System.currentTimeMillis() - pollStart) > LOGIN_CONFIRM_TIMEOUT_MS) {
+					throw new ApplicationException("Zeitueberschreitung Login-Best\u00E4tigung in der App");
+				}
+				// wait for the next poll in small steps to react on cancel quickly
+				long nextPoll = System.currentTimeMillis() + LOGIN_POLL_INTERVAL_MS;
+				while (System.currentTimeMillis() < nextPoll) {
+					if (confirmDialog != null && confirmDialog.isCancelled()) {
+						log(Level.INFO, "Login vom Benutzer abgebrochen");
+						// handled by Hibiscus as cancelled synchronization, password is kept
+						throw new OperationCanceledException("Trade Republic login cancelled by user");
+					}
+					Thread.sleep(CONFIRM_CANCEL_CHECK_INTERVAL_MS);
+				}
+	
+				updateRequestAuthHeaders(headers);
+				response = doRequest(TRADEREP_LOGIN_PROCESS_URL + processId, 
+						HttpMethod.GET, headers, "application/json", null);
+				if (response.getHttpStatus() != 200) {
+					log(Level.DEBUG, "Login Step 2 poll HTTP " + response.getHttpStatus() + ": " + response.getContent());
+					if (isWafRejection(response)) {
+						// single failed poll (WAF token just changing) is tolerated, the timeout limits retries
+						continue;
+					}
+					throwIfTooManyRequests(response);
+					throw new ApplicationException("Login Step 2 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
+				}
+				collectSessionCookies(response, "Login Step 2");
+				json = response.getJSONObject();
+				loginStatus = json.optString("status", "PENDING");
+				log(Level.DEBUG, "Login Step 2 poll status: " + loginStatus);
+				
+				if (!json.isNull("requiredAction")) {
+					// e.g. further verification step - not supported
+					log(Level.DEBUG, "Login Step 2 response: " + json);
+					throw new ApplicationException("Login erfordert weitere Aktion (nicht unterst\u00FCtzt): " + json.get("requiredAction"));
+				}
 			}
-			Thread.sleep(LOGIN_POLL_INTERVAL_MS);
-			
-			updateRequestAuthHeaders(headers);
-			response = doRequest(TRADEREP_LOGIN_PROCESS_URL + processId, 
-					HttpMethod.GET, headers, "application/json", null);
-			if (response.getHttpStatus() != 200) {
-				// single failed poll (e.g. WAF token just changing) is tolerated, the timeout limits retries
-				log(Level.DEBUG, "Login Step 2 poll HTTP " + response.getHttpStatus() + ": " + response.getContent());
-				continue;
-			}
-			collectSessionCookies(response, "Login Step 2");
-			json = response.getJSONObject();
-			loginStatus = json.optString("status", "PENDING");
-			log(Level.DEBUG, "Login Step 2 poll status: " + loginStatus);
-			
-			if (!json.isNull("requiredAction")) {
-				// e.g. further verification step - not supported
-				log(Level.DEBUG, "Login Step 2 response: " + json);
-				throw new ApplicationException("Login erfordert weitere Aktion (nicht unterst\u00FCtzt): " + json.get("requiredAction"));
+		} finally {
+			if (confirmDialog != null) {
+				// closes the dialog on success, error, timeout and cancel
+				confirmDialog.close();
 			}
 		}
 		// web app treats CONFIRMED and COMPLETED as success
@@ -241,6 +297,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		
 		trialCount = 0;
 		response = null;
+		boolean retryAccount;
 		do {
 			log(Level.DEBUG, "(re-)try getting account data");
 			updateRequestAuthHeaders(headers);
@@ -250,14 +307,17 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 					null);
 			
 			trialCount++;
-			if (response.getHttpStatus() != 200) {
+			// retry only on AWS WAF rejections (403/405)
+			retryAccount = isWafRejection(response) && (trialCount < 3);
+			if (retryAccount) {
 				// try with new AWS WAF token after a moment
 				Thread.sleep(300);
 			}
-		} while ((response.getHttpStatus() != 200) && (trialCount < 3));
-		
+		} while (retryAccount);
+
 		if (response.getHttpStatus() != 200) {
 			log(Level.DEBUG, "Response: " + response.getContent());
+			throwIfTooManyRequests(response);
 			throw new ApplicationException("Holen der Kontodaten fehlgeschlagen");
 		}
 		collectSessionCookies(response, "Account");
@@ -278,10 +338,25 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 					untilDate = u.getDatum();
 				}
 			}
-			var gc = GregorianCalendar.getInstance();
-			gc.setTime(untilDate);
+			
+			// works for java.util.Date and java.sql.Date (java.sql.Date.toInstant() throws)
+			LocalDate until = Instant.ofEpochMilli(untilDate.getTime())
+					.atZone(ZoneId.systemDefault())
+					.toLocalDate()
+					.minusDays(30);
+
+			// back to java.util.Date
+			untilDate = java.util.Date.from(until.atStartOfDay(ZoneId.systemDefault()).toInstant());
+			//var gc = GregorianCalendar.getInstance();
+			//gc.setTime(untilDate);
 			// to be sure
-			gc.add(GregorianCalendar.DAY_OF_MONTH, -10);
+			//gc.add(GregorianCalendar.DAY_OF_MONTH, -10);
+			//untilDate = gc.getTime();
+			log(Level.INFO, "Saldo und Ums\u00E4tze abrufen bis: ~" + HBCI.DATEFORMAT.format(untilDate));
+		}
+		
+		if (fetchAll || (untilDate == null)) {
+			log(Level.INFO, "Saldo und Ums\u00E4tze abrufen bis: alle" );
 		}
 		
 		String destUri = TRADEREP_WSS_URL;
@@ -289,7 +364,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		client.getHttpClient().setRequestBufferSize(64 * 1024);
 		String clientVersion = pwrt.trHeaders.getOrDefault("x-tr-app-version", TRADEREP_DEFAULT_CLIENT_VERSION);
 		log(Level.DEBUG, "WSS client version: " + clientVersion);
-		TraderepublicWebSocket socket = new TraderepublicWebSocket(this, clientVersion, untilDate);
+		TraderepublicWebSocket socket = new TraderepublicWebSocket(this, clientVersion, fetchAll ? null : untilDate);
 
         try {
         		String awsWafToken = pwrt.awsWafToken;
@@ -300,9 +375,11 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
             ClientUpgradeRequest request = new ClientUpgradeRequest();
 
             // Add headers
-            request.setHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0)");
+            // same user agent as for login (background browser), fallback if not available
+            request.setHeader("User-Agent", !isBlank(pwrt.userAgent) ? pwrt.userAgent : "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0)");
             request.setHeader("Origin", "https://app.traderepublic.com");
-            request.setHeader("Accept-Language", "en-US,en;q=0.5");
+            // as sent by the browser in the WebSocket handshake (see HAR of browser login)
+            request.setHeader("Accept-Language", "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7");
             request.setHeader("Accept-Encoding", "gzip, deflate, br, zstd");
             request.setHeader("Sec-WebSocket-Extensions", "permessage-deflate");
             request.setHeader("Sec-WebSocket-Version", "13");
@@ -521,11 +598,15 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 							duplicateRxFound = true;
 							if (duplicate.hasFlag(Umsatz.FLAG_NOTBOOKED))
 							{
-								// compare by datum, id, betrag -> daher kein update
 								duplicate.setFlags(newUmsatz.getFlags());
 								duplicate.setSaldo(newUmsatz.getSaldo());
 								duplicate.setWeitereVerwendungszwecke(newUmsatz.getWeitereVerwendungszwecke());
-		
+								// some fields might only be changed if duplicate by transactionID
+								// if no ID and duplicate by Betrag, Datum.... the transactions wouldn't be duplicate anyway
+								duplicate.setZweck(newUmsatz.getZweck());
+								duplicate.setZweck2(newUmsatz.getZweck2());
+								duplicate.setDatum(newUmsatz.getDatum());
+								duplicate.setBetrag(newUmsatz.getBetrag());
 								duplicate.setGegenkontoBLZ(newUmsatz.getGegenkontoBLZ());
 								duplicate.setGegenkontoName(newUmsatz.getGegenkontoName());
 								duplicate.setGegenkontoNummer(newUmsatz.getGegenkontoNummer());
@@ -560,21 +641,23 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 				
 				updatePercentComplete(95);
 				log(Level.INFO, "Import erfolgreich. Pr\u00FCfe Reservierungen ...");
-				
-				umsaetze.begin();
-				while (umsaetze.hasNext())
-				{
-					Umsatz umsatz = umsaetze.next();
-					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
-					{
-						if (!duplicatesRxNotBooked.contains(umsatz))
-						{
-							var id = umsatz.getID();
-							umsatz.delete();
-							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
-						}
-					}
-				}
+
+				log(Level.INFO, "L\u00f6sche nicht mehr existierende Reservierungen");
+				deleteMissingUnbooked(duplicatesRxNotBooked);
+//				umsaetze.begin();
+//				while (umsaetze.hasNext())
+//				{
+//					Umsatz umsatz = umsaetze.next();
+//					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
+//					{
+//						if (!duplicatesRxNotBooked.contains(umsatz))
+//						{
+//							var id = umsatz.getID();
+//							umsatz.delete();
+//							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
+//						}
+//					}
+//				}
 				
             } // if fetchUmsatz
 
@@ -606,6 +689,57 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
  			} catch (Exception e) {}
         }
 		return true;
+	}
+
+	/**
+	 * @return true if the request was rejected by the AWS WAF (403/405) - a retry with a new token may help
+	 */
+	private static boolean isWafRejection(WebResult response) {
+		int status = response.getHttpStatus();
+		return (status == 403) || (status == 405);
+	}
+
+	/**
+	 * Throws an exception with the waiting time given by the server if the response is a rate limit (429),
+	 * e.g. {"errors":[{"errorCode":"TOO_MANY_REQUESTS","meta":{"nextAttemptInSeconds":52,...}}]}
+	 */
+	private static void throwIfTooManyRequests(WebResult response) throws ApplicationException {
+		if (response.getHttpStatus() != 429) {
+			return;
+		}
+		int nextAttemptInSeconds = -1;
+		var errors = response.getJSONObject().optJSONArray("errors");
+		if (errors != null && errors.length() > 0) {
+			var meta = errors.optJSONObject(0) != null ? errors.optJSONObject(0).optJSONObject("meta") : null;
+			if (meta != null) {
+				nextAttemptInSeconds = meta.optInt("nextAttemptInSeconds", -1);
+			}
+		}
+		if (nextAttemptInSeconds > 0) {
+			throw new ApplicationException("Zu viele Anmeldeversuche. Bitte in ca. " + nextAttemptInSeconds + " Sekunden erneut versuchen.");
+		}
+		throw new ApplicationException("Zu viele Anmeldeversuche. Bitte sp\u00E4ter erneut versuchen.");
+	}
+
+	/**
+	 * Logs the decoded device info (x-tr-device-info is Base64 encoded JSON) to compare it between runs.
+	 * The stable device id is shortened.
+	 */
+	private void logDeviceInfo(String deviceInfoHeader) {
+		if (isBlank(deviceInfoHeader)) {
+			log(Level.DEBUG, "device info: not available");
+			return;
+		}
+		try {
+			var deviceInfo = new JSONObject(new String(java.util.Base64.getDecoder().decode(deviceInfoHeader), utf8));
+			var stableDeviceId = deviceInfo.optString("stableDeviceId");
+			if (stableDeviceId.length() > 12) {
+				deviceInfo.put("stableDeviceId", stableDeviceId.substring(0, 12) + "...");
+			}
+			log(Level.DEBUG, "device info: " + deviceInfo);
+		} catch (Exception e) {
+			log(Level.DEBUG, "device info: unable to decode - " + e.getMessage());
+		}
 	}
 
 	/**

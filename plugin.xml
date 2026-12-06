@@ -3,15 +3,33 @@
 <plugin xmlns="http://www.willuhn.de/schema/jameica-plugin"
         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:schemaLocation="http://www.willuhn.de/schema/jameica-plugin http://www.willuhn.de/schema/jameica-plugin-1.2.xsd"
-        name="hibiscus.syncNorthTommy" version="0.4.0" class="de.northtommy.hibiscus.syncNorthTommy.Plugin">
+        name="hibiscus.syncNorthTommy" version="0.5.0" class="de.northtommy.hibiscus.syncNorthTommy.Plugin">
 
   <description>Hibiscus Plugin zur Kontensynchronisation für Amazon VISA (Zinia Bank), TradeRepublic</description>
-  <url>https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.4.0/hibiscus.syncNorthTommy.zip</url>
+  <url>https://northtommy.linkpc.net/hibiscus/hibiscus.syncNorthTommy/0.5.0/hibiscus.syncNorthTommy.zip</url>
   <homepage>https://github.com/NorthTommy/hibiscus.syncNorthTommy</homepage>
   <license>GPL - http://www.gnu.org/copyleft/gpl.html</license>
 
   <requires jameica="2.10.0+">
     <import plugin="hibiscus" version="2.10.0+" />
+    <!-- Playwright + stealth4j kommen aus dem separaten Bibliotheks-Plugin "Playwright"
+         (gemeinsame Nutzung, keine doppelten/kollidierenden Playwright-Jars mehr). -->
+    <import plugin="Playwright" version="1.65.2+" />
+    <!-- htmlunit (inkl. seiner transitiven Abhaengigkeiten wie commons-*/httpclient) kommt
+         aus dem bestehenden Plugin "hibiscus.scripting.htmlunit" - wir liefern diese Jars
+         daher nicht selbst mit. -->
+    <import plugin="hibiscus.scripting.htmlunit" version="4.4.0+" />
+    <!-- okhttp (+okio, +okhttp-sse) und Conscrypt aus dem "okhttp"-Bibliotheks-Plugin
+         Versionsfloor wird beim Build auf die kompilierte okhttp-Version gesetzt (siehe init).
+         NorthTommy nutzt diese Bibliotheken aktuell nicht (HTTP weiterhin ueber HtmlUnit), daher nicht benoetigt.
+    <import plugin="okhttp" version="5.5.1+" />-->
+    <!-- org.json aus dem "json"-Bibliotheks-Plugin (bekannte Konfliktquelle -> nur EINE
+         gemeinsame Version). Niedriger Floor: wir kompilieren gegen unsere Version, nutzen
+         zur Laufzeit die (neuere) des Plugins. -->
+    <import plugin="org.json" version="20190722+" />
+
+    <!-- Jetty WebSocket (websocket-client 9.4, fuer TradeRepublic) gibt es nicht als
+         Bibliotheks-Plugin - diese Jars werden weiterhin im eigenen lib/ mitgeliefert. -->
   </requires>
 
 

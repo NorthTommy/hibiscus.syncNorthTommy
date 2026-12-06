@@ -7,28 +7,66 @@
     </classpath>
   </taskdef>
 
+  <!-- Neueste Playwright-Version von Maven Central ermitteln — dieselbe, die auch das
+       separate "Playwright"-Bibliotheks-Plugin buendelt. Wird zum Kompilieren verwendet und
+       als Mindest-Anforderung in plugin.xml gesetzt (siehe init), damit Compile- und
+       Laufzeit-Version zusammenpassen. -->
+<!-- RAUS	NorthTommy kompiliert vorerst gegen die feste Version weiter unten; zur
+       Laufzeit wird die (neuere) Version des Playwright-Plugins verwendet. -->
+  <get src="https://repo1.maven.org/maven2/com/microsoft/playwright/playwright/maven-metadata.xml"
+       dest="build/pw-metadata.xml" usetimestamp="false" />
+  <xmlproperty file="build/pw-metadata.xml" prefix="pw" collapseattributes="true" />
+  <property name="playwright.version" value="${pw.metadata.versioning.release}" />
+  <echo message="Playwright-Version (compile): ${playwright.version}" />
 
   <resolver:resolve failOnMissingAttachments="false">
     <resolver:dependencies>
+      <!-- Alle folgenden Bibliotheken werden nur zum Kompilieren nach lib/ geladen. Zur Laufzeit
+           kommen json, htmlunit, Playwright, stealth4j und kotlin-stdlib aus den importierten
+           Bibliotheks-Plugins (siehe plugin.xml und Ziel "zip"). Nur Jetty WebSocket wird
+           weiterhin selbst mitgeliefert. -->
       <resolver:dependency groupId="org.json" artifactId="json" version="20190722" />
       <resolver:dependency groupId="org.htmlunit" artifactId="htmlunit" version="4.4.0" />
+      <resolver:dependency groupId="com.microsoft.playwright" artifactId="playwright" version="${playwright.version}" />
 <!--      <resolver:dependency groupId="org.htmlunit" artifactId="htmlunit-websocket-client" version="4.13.0" />-->
 
       <resolver:dependency groupId ="org.eclipse.jetty.websocket" artifactId="websocket-client" version="9.4.57.v20241219" />
-    	
-      <resolver:dependency groupId="com.microsoft.playwright" artifactId="playwright" version="1.56.0" />
+
+<!-- RAUS      <resolver:dependency groupId="com.microsoft.playwright" artifactId="playwright" version="1.56.0" />-->
 <!-- Maven-Version ist für Java >17 compiliert, daher nicht nutzbar -->
 <!--      <resolver:dependency groupId="io.github.kihdev.playwright-stealth-4j" artifactId="playwright-stealth-4j" version="1.0.0" />-->
     	<resolver:dependency groupId="org.jetbrains.kotlin" artifactId="kotlin-stdlib" version="2.2.0" />
+      <!-- SyncusGnampfus kompiliert zusaetzlich gegen jackson-databind sowie okhttp, okhttp-sse
+           und conscrypt-openjdk-uber (Laufzeit aus dem "okhttp"-Plugin). NorthTommy nutzt diese
+           Bibliotheken aktuell nicht (HTTP weiterhin ueber HtmlUnit), daher nicht benoetigt.
+      <resolver:dependency groupId="com.fasterxml.jackson.core" artifactId="jackson-databind" version="2.21.2"/>
+      #okhttp/conscrypt: neueste Version zum Kompilieren (Laufzeit liefert das okhttp-Plugin).
+      #     org.json bleibt bewusst auf der bestehenden Version (siehe oben).
+      <resolver:dependency groupId="com.squareup.okhttp3" artifactId="okhttp" version="${okhttp.version}" />
+      <resolver:dependency groupId="com.squareup.okhttp3" artifactId="okhttp-sse" version="${okhttp.version}" />
+      <resolver:dependency groupId="org.conscrypt" artifactId="conscrypt-openjdk-uber" version="${conscrypt.version}" />
+      -->
     </resolver:dependencies>
     <resolver:files refid="src.files" dir="lib" layout="{artifactId}-{classifier}.{extension}"/>
   </resolver:resolve>
-	
+
   <target name="init" description="inits the build">
 
     <property environment="env" />
     <property name="build.dir" value="build" />
     <buildnumber file="${build.dir}/BUILD" />
+
+    <!-- Playwright-/okhttp-Import-Anforderung auf die tatsaechlich verwendete Version setzen,
+         damit zur Laufzeit kein aelteres Bibliotheks-Plugin als beim Kompilieren geladen wird.
+         (json bleibt bei seinem festen, niedrigen Floor.) -->
+    <replaceregexp file="plugin.xml" flags="g"
+        match="(&lt;import plugin=&quot;Playwright&quot; version=)&quot;[^&quot;]*&quot;"
+        replace="\1&quot;${playwright.version}+&quot;" />
+    <!-- NorthTommy: aktuell nicht ben�tigt -->
+    <!--<replaceregexp file="plugin.xml" flags="g"
+            match="(&lt;import plugin=&quot;okhttp&quot; version=)&quot;[^&quot;]*&quot;"
+            replace="\1&quot;${okhttp.version}+&quot;" />-->
+
     <xmlproperty file="plugin.xml" collapseattributes="true"/>
 
     <!-- create tag -->
@@ -97,7 +135,6 @@
     </exec>
   </target>
 
-
   <target depends="compile" name="jar" description="generates the jar file">
     <mkdir dir="${project.release}" />
     <mkdir dir="${project.zipdir}" />
@@ -129,6 +166,45 @@
       <fileset dir="${lib.dir}">
         <exclude name="**/*ant*.jar" />
         <exclude name="**/maven-resolver-ant-tasks*.jar" />
+        <!-- Playwright + Browser-Treiber + stealth4j + Kotlin-Runtime werden vom separaten
+             "Playwright"-Bibliotheks-Plugin bereitgestellt (via jameica-import; dessen Jars
+             liegen im gemeinsamen ClassLoader). Nur zum Kompilieren in lib/ vorhanden, NICHT
+             mit ausliefern (spart u.a. das 200-MB-driver-bundle und vermeidet Versions-
+             konflikte zwischen Plugins). Kotlin-stdlib gehoert zu Playwright, weil stealth4j
+             die Kotlin-Runtime braucht. -->
+        <exclude name="**/playwright*.jar" />
+        <exclude name="**/driver*.jar" />
+        <exclude name="**/kotlin-stdlib*.jar" />
+        <!-- htmlunit inkl. seiner transitiven Abhaengigkeiten kommt aus dem Plugin
+             "hibiscus.scripting.htmlunit" (importiert). Nichts davon selbst mitliefern. -->
+        <exclude name="**/htmlunit*.jar" />
+        <exclude name="**/neko-htmlunit*.jar" />
+        <exclude name="**/commons-*.jar" />
+        <exclude name="**/httpclient*.jar" />
+        <exclude name="**/httpcore*.jar" />
+        <exclude name="**/httpmime*.jar" />
+        <exclude name="**/dec.jar" />
+        <!-- Jackson liefert das Hibiscus-Core-Plugin mit (immer geladen, da importiert); wir
+             kompilieren gegen unsere Version, liefern sie aber nicht mit und nutzen zur
+             Laufzeit die von Hibiscus (nur Basis-ObjectMapper-API -> versionsunkritisch). -->
+        <exclude name="**/jackson-*.jar" />
+        <!-- okhttp (+okio, +okhttp-sse) und Conscrypt kommen aus dem "okhttp"-Plugin,
+             org.json aus dem "json"-Plugin. Nur zum Kompilieren in lib/, nicht ausliefern. -->
+        <exclude name="**/okhttp*.jar" />
+        <exclude name="**/okio*.jar" />
+        <exclude name="**/conscrypt*.jar" />
+      	
+        <!-- org.json kommt aus dem "json"-Plugin. Nur zum Kompilieren in lib/, nicht ausliefern. -->
+        <exclude name="**/json.jar" />
+        <!-- Nicht benoetigte transitive Reste (nur Compile-Zeit-Annotationen bzw. von anderen
+             Bibliotheks-Plugins bereitgestellt) - nicht ausliefern. -->
+        <exclude name="**/gson*.jar" />
+        <exclude name="**/annotations*.jar" />
+        <exclude name="**/error_prone_annotations*.jar" />
+        <exclude name="**/opentest4j*.jar" />
+        <exclude name="**/jspecify*.jar" />
+        <!-- Jetty WebSocket (websocket-*, jetty-*) gibt es nicht als Bibliotheks-Plugin und wird
+             daher weiterhin mitgeliefert (kein exclude). -->
       </fileset>
     </copy>
 

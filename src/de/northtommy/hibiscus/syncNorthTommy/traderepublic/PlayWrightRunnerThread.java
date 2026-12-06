@@ -37,6 +37,8 @@ public class PlayWrightRunnerThread extends Thread {
     public volatile String awsWafToken = null;
     // x-tr-* headers as sent by the web app (lower case keys)
     public volatile Map<String, String> trHeaders = Map.of();
+    // user agent of the browser as sent to the API (matches browser data in x-tr-device-info)
+    public volatile String userAgent = null;
 
     // Abbruchsteuerung
     private volatile boolean running = true;
@@ -208,6 +210,9 @@ public class PlayWrightRunnerThread extends Thread {
                 newTrHeaders.put(k, value);
             } else if (k.equals("x-aws-waf-token") && !value.isBlank()) {
                 setWafToken(value, "API request");
+            } else if (k.equals("user-agent") && !value.isBlank() && !value.equals(userAgent)) {
+                userAgent = value;
+                syncJobLogger.log(Level.DEBUG, "User-Agent taken over from web app: " + value);
             }
         });
         if (!newTrHeaders.equals(trHeaders)) {
