@@ -138,9 +138,17 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		Thread.sleep(1000);
 		
 		// add default headers for any communication
-		headers.add(new KeyValue<String, String>("Accept", "*/*"));
-		headers.add(new KeyValue<String, String>("Accept-Language", "en"));
+		// Accept, Accept-Language and Origin as sent by the web app (see HAR of browser login)
+		headers.add(new KeyValue<String, String>("Accept", "application/json, text/plain, */*"));
+		headers.add(new KeyValue<String, String>("Accept-Language", "de"));
 		headers.add(new KeyValue<String, String>("Accept-Encoding", "gzip, deflate, br, zstd"));
+		headers.add(new KeyValue<String, String>("Origin", "https://app.traderepublic.com"));
+		// user agent of the background browser, so that it matches the browser data in x-tr-device-info
+		if (!isBlank(pwrt.userAgent)) {
+			headers.add(new KeyValue<String, String>("User-Agent", pwrt.userAgent));
+		} else {
+			log(Level.WARN, "got no User-Agent from web app - default user agent is used");
+		}
 		// x-tr-platform, x-tr-app-version, x-tr-device-info as sent by the web app
 		for (var trHeader : pwrt.trHeaders.entrySet()) {
 			headers.add(new KeyValue<String, String>(trHeader.getKey(), trHeader.getValue()));
@@ -158,22 +166,42 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		
 		trialCount = 0;
 		response = null;
+		boolean retryLogin;
 		do {
 			log(Level.DEBUG, "(re-)try login Step 1");
 			updateRequestAuthHeaders(headers);
-			
-			response = doRequest(TRADEREP_LOGIN_URL, HttpMethod.POST, headers, "application/json", 
+
+			response = doRequest(TRADEREP_LOGIN_URL, HttpMethod.POST, headers, "application/json",
 					loginBody.toString());
-			
+
 			trialCount++;
-			if (response.getHttpStatus() != 200) {
+			// retry only on AWS WAF rejections (403/405); every retry is a full login with PIN,
+			// so other errors (e.g. 429 TOO_MANY_REQUESTS) must not be repeated
+			int status = response.getHttpStatus();
+			retryLogin = ((status == 403) || (status == 405)) && (trialCount < 3);
+			if (retryLogin) {
 				// try with new AWS WAF token after a moment
 				Thread.sleep(300);
 			}
-		} while ((response.getHttpStatus() != 200) && (trialCount < 3));
+		} while (retryLogin);
 		
 		if (response.getHttpStatus() != 200) {
 			log(Level.DEBUG, "login Step 1 response: " + response.getContent());
+			if (response.getHttpStatus() == 429) {
+				// rate limit of the server, e.g. {"errors":[{"errorCode":"TOO_MANY_REQUESTS","meta":{"nextAttemptInSeconds":52,...}}]}
+				int nextAttemptInSeconds = -1;
+				var errors = response.getJSONObject().optJSONArray("errors");
+				if (errors != null && errors.length() > 0) {
+					var meta = errors.optJSONObject(0) != null ? errors.optJSONObject(0).optJSONObject("meta") : null;
+					if (meta != null) {
+						nextAttemptInSeconds = meta.optInt("nextAttemptInSeconds", -1);
+					}
+				}
+				if (nextAttemptInSeconds > 0) {
+					throw new ApplicationException("Zu viele Anmeldeversuche. Bitte in ca. " + nextAttemptInSeconds + " Sekunden erneut versuchen.");
+				}
+				throw new ApplicationException("Zu viele Anmeldeversuche. Bitte sp\u00E4ter erneut versuchen.");
+			}
 			throw new ApplicationException("Login Step 1 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
 		}
 		collectSessionCookies(response, "Login Step 1");
