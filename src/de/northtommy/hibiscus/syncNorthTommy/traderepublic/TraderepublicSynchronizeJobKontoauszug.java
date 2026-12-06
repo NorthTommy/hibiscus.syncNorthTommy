@@ -39,6 +39,7 @@ import de.willuhn.jameica.hbci.rmi.Konto;
 import de.willuhn.jameica.hbci.rmi.Umsatz;
 import de.willuhn.jameica.hbci.synchronize.SynchronizeBackend;
 import de.willuhn.jameica.system.Application;
+import de.willuhn.jameica.system.OperationCanceledException;
 import de.willuhn.logging.Level;
 import de.willuhn.util.ApplicationException;
 
@@ -61,6 +62,10 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 	private static final String TRADEREP_DEFAULT_CLIENT_VERSION = "14.23.3";
 	// polling interval of the login process (web app polls every ~2.3s)
 	private static final int LOGIN_POLL_INTERVAL_MS = 2000;
+	// interval for checking the cancel button of the confirmation dialog while waiting for the next poll
+	private static final int CONFIRM_CANCEL_CHECK_INTERVAL_MS = 200;
+	// maximum time to wait until the confirmation dialog is shown
+	private static final int CONFIRM_DIALOG_OPEN_TIMEOUT_MS = 10000;
 	// max. time for the user to confirm the login in the app (server side expiry is ~2min)
 	private static final int LOGIN_CONFIRM_TIMEOUT_MS = 150000;
 	
@@ -212,38 +217,64 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		// Login step 2: poll login process until the user confirmed in the app
 		
 		log(Level.INFO, "Bitte den Login in der Traderepublic App best\u00E4tigen");
-		// NOTE: if notifyUser() is modal, polling continues after the dialog was closed
-		Application.getCallback().notifyUser("Bitte bestaetige den Login mittels der Traderepublic App");
-		
+		// GUI: modal dialog with cancel button, opened in its own thread. Polling starts only after
+		// the dialog is shown, so it can always be closed when polling is finished.
+		// Server/console mode: notifyUser() does not block there.
+		TraderepublicConfirmDialog confirmDialog = null;
+		if (!Application.inServerMode()) {
+			confirmDialog = new TraderepublicConfirmDialog("Trade Republic", "Bitte best\u00E4tige den Login mittels der Traderepublic App.");
+			if (!confirmDialog.openInBackground(CONFIRM_DIALOG_OPEN_TIMEOUT_MS)) {
+				log(Level.WARN, "confirmation dialog could not be shown - polling anyway");
+			}
+		} else {
+			Application.getCallback().notifyUser("Bitte best\u00E4tige den Login mittels der Traderepublic App");
+		}
+
 		long pollStart = System.currentTimeMillis();
 		String loginStatus = "PENDING";
-		while (loginStatus.equalsIgnoreCase("PENDING")) {
-			if ((System.currentTimeMillis() - pollStart) > LOGIN_CONFIRM_TIMEOUT_MS) {
-				throw new ApplicationException("Zeitueberschreitung Login-Best\u00E4tigung in der App");
-			}
-			Thread.sleep(LOGIN_POLL_INTERVAL_MS);
-			
-			updateRequestAuthHeaders(headers);
-			response = doRequest(TRADEREP_LOGIN_PROCESS_URL + processId, 
-					HttpMethod.GET, headers, "application/json", null);
-			if (response.getHttpStatus() != 200) {
-				log(Level.DEBUG, "Login Step 2 poll HTTP " + response.getHttpStatus() + ": " + response.getContent());
-				if (isWafRejection(response)) {
-					// single failed poll (WAF token just changing) is tolerated, the timeout limits retries
-					continue;
+		try {
+			while (loginStatus.equalsIgnoreCase("PENDING")) {
+				if ((System.currentTimeMillis() - pollStart) > LOGIN_CONFIRM_TIMEOUT_MS) {
+					throw new ApplicationException("Zeitueberschreitung Login-Best\u00E4tigung in der App");
 				}
-				throwIfTooManyRequests(response);
-				throw new ApplicationException("Login Step 2 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
+				// wait for the next poll in small steps to react on cancel quickly
+				long nextPoll = System.currentTimeMillis() + LOGIN_POLL_INTERVAL_MS;
+				while (System.currentTimeMillis() < nextPoll) {
+					if (confirmDialog != null && confirmDialog.isCancelled()) {
+						log(Level.INFO, "Login vom Benutzer abgebrochen");
+						// handled by Hibiscus as cancelled synchronization, password is kept
+						throw new OperationCanceledException("Trade Republic login cancelled by user");
+					}
+					Thread.sleep(CONFIRM_CANCEL_CHECK_INTERVAL_MS);
+				}
+	
+				updateRequestAuthHeaders(headers);
+				response = doRequest(TRADEREP_LOGIN_PROCESS_URL + processId, 
+						HttpMethod.GET, headers, "application/json", null);
+				if (response.getHttpStatus() != 200) {
+					log(Level.DEBUG, "Login Step 2 poll HTTP " + response.getHttpStatus() + ": " + response.getContent());
+					if (isWafRejection(response)) {
+						// single failed poll (WAF token just changing) is tolerated, the timeout limits retries
+						continue;
+					}
+					throwIfTooManyRequests(response);
+					throw new ApplicationException("Login Step 2 fehlgeschlagen (HTTP " + response.getHttpStatus() + ")");
+				}
+				collectSessionCookies(response, "Login Step 2");
+				json = response.getJSONObject();
+				loginStatus = json.optString("status", "PENDING");
+				log(Level.DEBUG, "Login Step 2 poll status: " + loginStatus);
+				
+				if (!json.isNull("requiredAction")) {
+					// e.g. further verification step - not supported
+					log(Level.DEBUG, "Login Step 2 response: " + json);
+					throw new ApplicationException("Login erfordert weitere Aktion (nicht unterst\u00FCtzt): " + json.get("requiredAction"));
+				}
 			}
-			collectSessionCookies(response, "Login Step 2");
-			json = response.getJSONObject();
-			loginStatus = json.optString("status", "PENDING");
-			log(Level.DEBUG, "Login Step 2 poll status: " + loginStatus);
-			
-			if (!json.isNull("requiredAction")) {
-				// e.g. further verification step - not supported
-				log(Level.DEBUG, "Login Step 2 response: " + json);
-				throw new ApplicationException("Login erfordert weitere Aktion (nicht unterst\u00FCtzt): " + json.get("requiredAction"));
+		} finally {
+			if (confirmDialog != null) {
+				// closes the dialog on success, error, timeout and cancel
+				confirmDialog.close();
 			}
 		}
 		// web app treats CONFIRMED and COMPLETED as success
