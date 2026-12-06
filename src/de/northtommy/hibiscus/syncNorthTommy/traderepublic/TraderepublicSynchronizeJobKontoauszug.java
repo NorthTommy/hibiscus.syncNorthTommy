@@ -75,10 +75,10 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 	protected SynchronizeBackend getBackend() { return backend; }
 
 	@Override
-	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
+	public boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean fetchAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
 	{
 		try {
-			return processInternal(konto, fetchSaldo, fetchUmsatz, umsaetze, user, passwort);
+			return processInternal(konto, fetchSaldo, fetchUmsatz, fetchAll, umsaetze, user, passwort);
 		} finally {
 			// browser must also be closed if login fails (before the websocket part with its own cleanup)
 			stopBrowser();
@@ -97,7 +97,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		}
 	}
 
-	private boolean processInternal(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
+	private boolean processInternal(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean fetchAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception
 	{
 		int trialCount = 0;
 		WebResult response = null;
@@ -289,7 +289,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		client.getHttpClient().setRequestBufferSize(64 * 1024);
 		String clientVersion = pwrt.trHeaders.getOrDefault("x-tr-app-version", TRADEREP_DEFAULT_CLIENT_VERSION);
 		log(Level.DEBUG, "WSS client version: " + clientVersion);
-		TraderepublicWebSocket socket = new TraderepublicWebSocket(this, clientVersion, untilDate);
+		TraderepublicWebSocket socket = new TraderepublicWebSocket(this, clientVersion, fetchAll ? null : untilDate);
 
         try {
         		String awsWafToken = pwrt.awsWafToken;
@@ -521,11 +521,15 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 							duplicateRxFound = true;
 							if (duplicate.hasFlag(Umsatz.FLAG_NOTBOOKED))
 							{
-								// compare by datum, id, betrag -> daher kein update
 								duplicate.setFlags(newUmsatz.getFlags());
 								duplicate.setSaldo(newUmsatz.getSaldo());
 								duplicate.setWeitereVerwendungszwecke(newUmsatz.getWeitereVerwendungszwecke());
-		
+								// some fields might only be changed if duplicate by transactionID
+								// if no ID and duplicate by Betrag, Datum.... the transactions wouldn't be duplicate anyway
+								duplicate.setZweck(newUmsatz.getZweck());
+								duplicate.setZweck2(newUmsatz.getZweck2());
+								duplicate.setDatum(newUmsatz.getDatum());
+								duplicate.setBetrag(newUmsatz.getBetrag());
 								duplicate.setGegenkontoBLZ(newUmsatz.getGegenkontoBLZ());
 								duplicate.setGegenkontoName(newUmsatz.getGegenkontoName());
 								duplicate.setGegenkontoNummer(newUmsatz.getGegenkontoNummer());
@@ -560,21 +564,23 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 				
 				updatePercentComplete(95);
 				log(Level.INFO, "Import erfolgreich. Pr\u00FCfe Reservierungen ...");
-				
-				umsaetze.begin();
-				while (umsaetze.hasNext())
-				{
-					Umsatz umsatz = umsaetze.next();
-					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
-					{
-						if (!duplicatesRxNotBooked.contains(umsatz))
-						{
-							var id = umsatz.getID();
-							umsatz.delete();
-							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
-						}
-					}
-				}
+
+				log(Level.INFO, "L\u00f6sche nicht mehr existierende Reservierungen");
+				deleteMissingUnbooked(duplicatesRxNotBooked);
+//				umsaetze.begin();
+//				while (umsaetze.hasNext())
+//				{
+//					Umsatz umsatz = umsaetze.next();
+//					if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED))
+//					{
+//						if (!duplicatesRxNotBooked.contains(umsatz))
+//						{
+//							var id = umsatz.getID();
+//							umsatz.delete();
+//							Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
+//						}
+//					}
+//				}
 				
             } // if fetchUmsatz
 

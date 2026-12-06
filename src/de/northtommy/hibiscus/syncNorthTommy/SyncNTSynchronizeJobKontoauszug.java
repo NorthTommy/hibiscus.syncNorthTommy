@@ -9,6 +9,7 @@ import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Hashtable;
 import java.util.List;
 
@@ -22,6 +23,7 @@ import org.htmlunit.WebRequest;
 import de.willuhn.datasource.rmi.DBIterator;
 import de.willuhn.jameica.hbci.SynchronizeOptions;
 import de.willuhn.jameica.hbci.messaging.ImportMessage;
+import de.willuhn.jameica.hbci.messaging.ObjectDeletedMessage;
 import de.willuhn.jameica.hbci.rmi.Konto;
 import de.willuhn.jameica.hbci.rmi.Umsatz;
 import de.willuhn.jameica.hbci.synchronize.SynchronizeBackend;
@@ -83,7 +85,7 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 			log(Level.DEBUG, "es wird auf eine Proxy-Konfiguration gepr\u00FCft ...");
 			proxyConfig = null;
 	
-			log(Level.INFO, "Proxy Einstellungen setzten ...");
+			log(Level.INFO, "Proxy Einstellungen setzen ...");
 	
 			if (Application.getConfig().getUseSystemProxy())
 			{
@@ -158,10 +160,26 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 	
 			webClient = getWebClient(null);
 	
-			if (process(konto, fetchSaldo, fetchUmsatz, umsaetze, user, passwort))
+			boolean forceAll = false;
+			if (konto.getSaldoDatum() == null)
 			{
-				if (cachePins) { passwortHashtable.put(walletAlias, passwort); }
-				if (storePins) { wallet.set(walletAlias, passwort); }
+				forceAll = true;
+				log(Level.INFO, "Kein Saldodatum, forciere Abruf aller Ums\u00E4tze!");
+			}
+			
+			try 
+			{
+				if (process(konto, fetchSaldo, fetchUmsatz, forceAll, umsaetze, user, passwort))
+				{
+					if (cachePins) { passwortHashtable.put(walletAlias, passwort); }
+					if (storePins) { wallet.set(walletAlias, passwort); }
+				}
+			}
+			catch (ApplicationException e) 
+			{
+				passwortHashtable.remove(walletAlias); 
+				wallet.set(walletAlias, null); 
+				throw e;
 			}
 		}
 		finally
@@ -196,6 +214,10 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 		if (proxyConfig != null)
 		{
 			webClient.getOptions().setProxyConfig(proxyConfig);
+		}
+		else
+		{
+			webClient.getOptions().setProxyConfig(new ProxyConfig());
 		}
 
 		if (cookieCache != null)
@@ -245,20 +267,42 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 		monitor.setPercentComplete(arg0);
 	}
 
-	public abstract boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception;
+	public abstract boolean process(Konto konto, boolean fetchSaldo, boolean fetchUmsatz, boolean forceAll, DBIterator<Umsatz> umsaetze, String user, String passwort) throws Exception;
 
 	protected Umsatz getDuplicateByCompare(Umsatz buchung) throws RemoteException
+	{
+		return getDuplicateByCompare(buchung, false);
+	}
+
+	/**
+	 * Finds a duplicate by comparing amount, date and purpose.
+	 * @param onlyExistingWithoutID if true, existing entries with a transaction ID are skipped
+	 *                              (they can only be matched by ID)
+	 */
+	protected Umsatz getDuplicateByCompare(Umsatz buchung, boolean onlyExistingWithoutID) throws RemoteException
 	{
 		umsaetze.begin();
 		while (umsaetze.hasNext())
 		{
 			Umsatz buchung2 = umsaetze.next();
 
+			if (onlyExistingWithoutID)
+			{
+				String t2ID = buchung2.getTransactionId();
+				if (t2ID != null && !t2ID.isBlank())
+				{
+					continue;
+				}
+			}
+
 			long d1 = buchung2.getDatum().getTime();
 			long d2 = buchung.getDatum().getTime();
-			long d3 = buchung.getValuta().getTime();
-			String z1 = buchung2.getZweck();
-			String z2 = buchung.getZweck();
+			// valuta may be missing
+			//Date v1 = buchung2.getValuta();
+			Date v2 = buchung.getValuta();
+			// treat missing purpose as empty text
+			String z1 = buchung2.getZweck() == null ? "" : buchung2.getZweck();
+			String z2 = buchung.getZweck() == null ? "" : buchung.getZweck();
 			Double b1 = buchung2.getBetrag();
 			Double b2 = buchung.getBetrag();
 
@@ -272,7 +316,10 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 			}
 
 			if (b1.equals(b2) &&
-					(d1 == d2 || d1 == d3) &&
+					(d1 == d2 || (v2 != null && d1 == v2.getTime())) &&
+					// to be checked - depends on bank (syncusGnapmfus changed it for its banks)
+					//(d1 == d2) &&
+					//(v1 != null && ((v2 != null && v1.getTime() == v2.getTime()) || v1.getTime() == d1)) &&
 					z1.equals(z2)
 					)
 			{
@@ -284,20 +331,35 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 
 	protected Umsatz getDuplicateById(Umsatz buchung) throws RemoteException 
 	{
+		String id = buchung.getTransactionId();
+		boolean hasId = id != null && !id.isBlank();
+		boolean existingWithoutId = false;
+
 		umsaetze.begin();
-		while (umsaetze.hasNext()) 
+		while (hasId && umsaetze.hasNext())
 		{
 			Umsatz buchung2 = umsaetze.next();
-
-			var tID = buchung2.getTransactionId(); 
-			if (tID == null)
+			String t2ID = buchung2.getTransactionId();
+			if (t2ID == null || t2ID.isBlank())
 			{
-				return getDuplicateByCompare(buchung);
+				existingWithoutId = true;
 			}
-			else if (buchung2.getTransactionId().equals(buchung.getTransactionId()))
+			else if (t2ID.equals(id))
 			{
 				return buchung2;
 			}
+		}
+
+		if (!hasId)
+		{
+			// no ID available: content comparison against all existing entries
+			return getDuplicateByCompare(buchung, false);
+		}
+		if (existingWithoutId)
+		{
+			// entries with an ID were already checked by ID above,
+			// so only compare against existing entries without an ID
+			return getDuplicateByCompare(buchung, true);
 		}
 		return null;
 	}
@@ -312,6 +374,21 @@ public abstract class SyncNTSynchronizeJobKontoauszug extends SynchronizeJobKont
 		}
 	}
 
+	protected void deleteMissingUnbooked(List<Umsatz> stillExistingUnbooked) throws RemoteException, ApplicationException
+	{
+		umsaetze.begin();
+		while (umsaetze.hasNext())
+		{
+			Umsatz umsatz = umsaetze.next();
+			if (umsatz.hasFlag(Umsatz.FLAG_NOTBOOKED) && !stillExistingUnbooked.contains(umsatz))
+			{
+				var id = umsatz.getID();
+				umsatz.delete();
+				Application.getMessagingFactory().sendMessage(new ObjectDeletedMessage(umsatz, id));
+			}
+		}
+	}
+	
 	protected WebResult doRequest(String url, HttpMethod method, List<KeyValue<String, String>> headers,
 			String contentType, String data) throws URISyntaxException, FailingHttpStatusCodeException, IOException, ApplicationException 
 	{
