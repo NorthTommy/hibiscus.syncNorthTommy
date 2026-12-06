@@ -47,6 +47,7 @@ import de.willuhn.util.ApplicationException;
 public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJobKontoauszug implements SyncNTSynchronizeJob , SyncNTSynchronizeJobKontoauszugLoggerI
 {
 
+	private static final String TRADEREP_REQUEST_ORIGIN = "https://app.traderepublic.com";
 	private static final String TRADEREP_PLAYWRIGTH_LOGIN = "https://app.traderepublic.com/login";
 	
 	private static final String TRADEREP_LOGIN_URL = "https://api.traderepublic.com/api/v2/auth/web/login";
@@ -148,7 +149,7 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
 		headers.add(new KeyValue<String, String>("Accept", "application/json, text/plain, */*"));
 		headers.add(new KeyValue<String, String>("Accept-Language", "de"));
 		headers.add(new KeyValue<String, String>("Accept-Encoding", "gzip, deflate, br, zstd"));
-		headers.add(new KeyValue<String, String>("Origin", "https://app.traderepublic.com"));
+		headers.add(new KeyValue<String, String>("Origin", TRADEREP_REQUEST_ORIGIN));
 		// user agent of the background browser, so that it matches the browser data in x-tr-device-info
 		if (!isBlank(pwrt.userAgent)) {
 			headers.add(new KeyValue<String, String>("User-Agent", pwrt.userAgent));
@@ -343,9 +344,11 @@ public class TraderepublicSynchronizeJobKontoauszug extends SyncNTSynchronizeJob
             ClientUpgradeRequest request = new ClientUpgradeRequest();
 
             // Add headers
-            request.setHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0)");
+            // same user agent as for login (background browser), fallback if not available
+            request.setHeader("User-Agent", !isBlank(pwrt.userAgent) ? pwrt.userAgent : "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0)");
             request.setHeader("Origin", "https://app.traderepublic.com");
-            request.setHeader("Accept-Language", "en-US,en;q=0.5");
+            // as sent by the browser in the WebSocket handshake (see HAR of browser login)
+            request.setHeader("Accept-Language", "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7");
             request.setHeader("Accept-Encoding", "gzip, deflate, br, zstd");
             request.setHeader("Sec-WebSocket-Extensions", "permessage-deflate");
             request.setHeader("Sec-WebSocket-Version", "13");
