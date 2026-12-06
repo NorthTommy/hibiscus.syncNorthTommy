@@ -28,3 +28,4 @@ Version		Date			Change
 0.5.0		2026-12-06		Backport minor changes from SyncusGnampfus for handling or password on failed login, delete disappeared NOTBOOKED-transactions, fetcAll when no saldo date
 							Fixed TR login detecting a "not"-App-Website-Client somehow
 							Removed most of dependent libraries from own jar and added dependencies to SyncusGnampfus deployed support-plugins
+							Added closing of "Login-Confirm"-Dialogbox automatically if the login passed using the mobile-App
